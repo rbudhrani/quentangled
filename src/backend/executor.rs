@@ -17,6 +17,8 @@ use num_complex::Complex64;
 pub struct SimulationResult {
     num_qubits: usize,
     pub(crate) amplitudes: Vec<Complex64>,
+    state_prep_errors: Vec<StatePrepError>,
+    state_prep_error_probability: f64,
 }
 
 impl SimulationResult {
@@ -27,11 +29,17 @@ impl SimulationResult {
     ///
     /// # Returns
     /// A result containing the qubit count and amplitudes, without the backend buffer.
-    fn from_state_vector(state: StateVector) -> Self {
+    fn from_state_vector(
+        state: StateVector,
+        state_prep_errors: &[StatePrepError],
+        state_prep_error_probability: f64,
+    ) -> Self {
         let (num_qubits, amplitudes) = state.into_parts();
         Self {
             num_qubits,
             amplitudes,
+            state_prep_errors: state_prep_errors.to_vec(),
+            state_prep_error_probability,
         }
     }
 
@@ -83,6 +91,29 @@ impl SimulationResult {
             .get(basis_state)
             .map(|amplitude| amplitude.norm_sqr())
     }
+
+    /// Returns the per-qubit state preparation errors for this result.
+    ///
+    /// The slice contains one entry for each qubit in the circuit.
+    pub fn state_prep_errors(&self) -> &[StatePrepError] {
+        &self.state_prep_errors
+    }
+
+    /// Returns the probability of this state preparation error assignment.
+    pub fn state_prep_error_probability(&self) -> f64 {
+        self.state_prep_error_probability
+    }
+}
+
+/// A state preparation operation selected for one qubit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatePrepError {
+    /// Prepare the qubit without an error.
+    NoError,
+    /// Apply a Pauli-X error before circuit execution.
+    X,
+    /// Apply a Pauli-Z error before circuit execution.
+    Z,
 }
 
 /// An error encountered while preparing or executing a circuit.
@@ -100,6 +131,8 @@ pub enum SimulationError {
         /// The index of the invalid qubit state.
         qubit: usize,
     },
+    /// The number of state preparation error permutations overflows `usize`.
+    StatePrepPermutationCountOverflow,
 }
 
 impl std::fmt::Display for SimulationError {
@@ -112,6 +145,10 @@ impl std::fmt::Display for SimulationError {
             Self::InvalidInitialQubitState { qubit } => write!(
                 formatter,
                 "initial state for qubit {qubit} must have finite, normalised amplitudes"
+            ),
+            Self::StatePrepPermutationCountOverflow => write!(
+                formatter,
+                "state preparation error permutation count overflows the platform size"
             ),
         }
     }
@@ -151,30 +188,90 @@ impl Simulator {
         &self.config
     }
 
-    /// Executes a circuit, optionally starting from a product state.
+    /// Executes the circuit once for every possible state preparation error assignment.
     ///
-    /// Each pair contains the `|0>` and `|1>` amplitudes for one qubit, ordered
-    /// by qubit index, with qubit 0 least significant. The pairs must describe
-    /// normalised single-qubit states; their tensor product is used as the input
-    /// state. This form cannot represent entangled input states. If
-    /// `initial_state` is `None`, the circuit starts in `|0...0>`.
+    /// Each qubit independently receives no error, an X error, or a Z error
+    /// according to this simulator's [`SimulatorConfig::state_prep_error`]
+    /// probabilities. Zero-probability choices are omitted. Results are returned
+    /// separately and are not averaged; each result includes its error assignment
+    /// and the assignment's probability.
+    ///
+    /// If `initial_state` is provided, each pair contains the `|0>` and `|1>`
+    /// amplitudes for one qubit, ordered by qubit index, with qubit 0 least
+    /// significant. The pairs must describe normalised single-qubit states; their
+    /// tensor product is used as the input state. This form cannot represent
+    /// entangled input states. If `initial_state` is `None`, the circuit starts
+    /// in `|0...0>`.
     ///
     /// # Arguments
     /// * `circuit` - The validated sequence of gates to execute.
     /// * `initial_state` - Optional per-qubit `(amplitude_0, amplitude_1)` pairs.
     ///
     /// # Returns
-    /// The final state amplitudes and derived probability accessors.
+    /// One result per possible non-zero-probability error assignment.
     ///
     /// # Errors
     /// Returns [`SimulationError::InitialStateQubitCountMismatch`] if the number
-    /// of pairs does not match the circuit width, or
+    /// of pairs does not match the circuit width,
     /// [`SimulationError::InvalidInitialQubitState`] if a pair is non-finite or
-    /// not normalised.
+    /// not normalised, or [`SimulationError::StatePrepPermutationCountOverflow`]
+    /// if the number of assignments cannot be represented.
     pub fn execute(
         &self,
         circuit: &Circuit,
         initial_state: Option<&[(Complex64, Complex64)]>,
+    ) -> Result<Vec<SimulationResult>, SimulationError> {
+        let config = self.config.state_prep_error;
+        let choices = [
+            (StatePrepError::NoError, config.p),
+            (StatePrepError::X, config.p_x),
+            (StatePrepError::Z, config.p_z),
+        ];
+        let active_choices = choices
+            .iter()
+            .filter(|(_, probability)| *probability > 0.0)
+            .count();
+        let permutation_count = (0..circuit.num_qubits())
+            .try_fold(1usize, |count, _| count.checked_mul(active_choices))
+            .ok_or(SimulationError::StatePrepPermutationCountOverflow)?;
+
+        let mut assignments = Vec::with_capacity(permutation_count);
+        collect_state_prep_assignments(
+            circuit.num_qubits(),
+            &choices,
+            &mut Vec::with_capacity(circuit.num_qubits()),
+            1.0,
+            &mut assignments,
+        );
+
+        assignments
+            .into_iter()
+            .map(|(errors, probability)| {
+                self.execute_assignment(circuit, initial_state, &errors, probability)
+            })
+            .collect()
+    }
+
+    /// Runs one state preparation error assignment through the circuit.
+    ///
+    /// Initialises the input state, applies each qubit's assigned error, then
+    /// executes the circuit and records the assignment and its probability.
+    ///
+    /// # Arguments
+    /// * `circuit` - The validated sequence of gates to execute.
+    /// * `initial_state` - Optional per-qubit `(amplitude_0, amplitude_1)` pairs.
+    /// * `state_prep_errors` - One error choice per qubit, ordered by qubit index.
+    /// * `state_prep_error_probability` - Probability weight for this assignment.
+    ///
+    /// # Errors
+    /// Returns an initial-state validation error if the supplied states do not
+    /// match the circuit width or contain invalid amplitudes.
+    fn execute_assignment(
+        &self,
+        circuit: &Circuit,
+        initial_state: Option<&[(Complex64, Complex64)]>,
+        state_prep_errors: &[StatePrepError],
+        state_prep_error_probability: f64,
     ) -> Result<SimulationResult, SimulationError> {
         let gates = &self.gates;
         let engine = self.config.engine;
@@ -206,6 +303,28 @@ impl Simulator {
             }
             None => StateVector::new(num_qubits),
         };
+
+        // For the state preparation errors, we apply the corresponding Pauli matrices to the qubits that have errors.
+        // We do not use the gate matrices from the config as they may have been configured with rotation errors, which we do not want to apply here.
+        let pauli_x = [
+            Complex64::new(0.0, 0.0),
+            Complex64::new(1.0, 0.0),
+            Complex64::new(1.0, 0.0),
+            Complex64::new(0.0, 0.0),
+        ];
+        let pauli_z = [
+            Complex64::new(1.0, 0.0),
+            Complex64::new(0.0, 0.0),
+            Complex64::new(0.0, 0.0),
+            Complex64::new(-1.0, 0.0),
+        ];
+        for (qubit, error) in state_prep_errors.iter().enumerate() {
+            match error {
+                StatePrepError::NoError => {}
+                StatePrepError::X => state.apply_single_qubit_gate(qubit, pauli_x, engine),
+                StatePrepError::Z => state.apply_single_qubit_gate(qubit, pauli_z, engine),
+            }
+        }
 
         for op in circuit.operations() {
             match op {
@@ -274,7 +393,11 @@ impl Simulator {
             }
         }
 
-        Ok(SimulationResult::from_state_vector(state))
+        Ok(SimulationResult::from_state_vector(
+            state,
+            state_prep_errors,
+            state_prep_error_probability,
+        ))
     }
 
     /// Estimates total circuit duration by summing configured gate durations.
@@ -288,6 +411,47 @@ impl Simulator {
     /// The estimated total duration in nanoseconds.
     pub fn estimated_duration_ns(&self, circuit: &Circuit) -> f64 {
         circuit.estimated_duration_ns(&self.config)
+    }
+}
+
+/// Appends every non-zero-probability state preparation assignment.
+///
+/// Errors in each assignment are ordered by qubit index, and assignments follow
+/// the order of `choices`. Each stored probability is the product of the selected
+/// per-qubit probabilities.
+///
+/// # Arguments
+/// * `num_qubits` - Number of qubits to assign an error choice to.
+/// * `choices` - Available errors and their probabilities, in output order.
+/// * `current` - The partially constructed assignment used during recursion.
+/// * `probability` - Product of the probabilities selected so far.
+/// * `assignments` - Output list of complete assignments and their probabilities.
+fn collect_state_prep_assignments(
+    num_qubits: usize,
+    choices: &[(StatePrepError, f64); 3],
+    current: &mut Vec<StatePrepError>,
+    probability: f64,
+    assignments: &mut Vec<(Vec<StatePrepError>, f64)>,
+) {
+    if current.len() == num_qubits {
+        assignments.push((current.clone(), probability));
+        return;
+    }
+
+    for (error, choice_probability) in choices {
+        if *choice_probability == 0.0 {
+            continue;
+        }
+
+        current.push(*error);
+        collect_state_prep_assignments(
+            num_qubits,
+            choices,
+            current,
+            probability * *choice_probability,
+            assignments,
+        );
+        current.pop();
     }
 }
 
@@ -351,7 +515,8 @@ mod tests {
 
         let state = Simulator::default()
             .execute(&circuit, Some(&initial_state))
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], plus));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(0.0, 0.0)));
@@ -371,7 +536,8 @@ mod tests {
 
         let state = Simulator::default()
             .execute(&circuit, Some(&initial_state))
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(
             state.amplitudes[0],
@@ -415,6 +581,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_execute_enumerates_state_prep_error_assignments_without_averaging() {
+        let config: SimulatorConfig =
+            toml::from_str("[state_prep_error]\np = 0.25\np_x = 0.5\np_z = 0.25\n").unwrap();
+        let simulator = Simulator::new(config).unwrap();
+        let circuit = Circuit::new(1);
+        let plus = Complex64::new(FRAC_1_SQRT_2, 0.0);
+        let initial_state = [(plus, plus)];
+
+        let results = simulator.execute(&circuit, Some(&initial_state)).unwrap();
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].state_prep_errors(), &[StatePrepError::NoError]);
+        assert_eq!(results[1].state_prep_errors(), &[StatePrepError::X]);
+        assert_eq!(results[2].state_prep_errors(), &[StatePrepError::Z]);
+        assert!((results[0].state_prep_error_probability() - 0.25).abs() < 1e-10);
+        assert!((results[1].state_prep_error_probability() - 0.5).abs() < 1e-10);
+        assert!((results[2].state_prep_error_probability() - 0.25).abs() < 1e-10);
+
+        assert!(approx_eq(results[0].amplitudes()[0], plus));
+        assert!(approx_eq(results[0].amplitudes()[1], plus));
+        assert!(approx_eq(results[1].amplitudes()[0], plus));
+        assert!(approx_eq(results[1].amplitudes()[1], plus));
+        assert!(approx_eq(results[2].amplitudes()[0], plus));
+        assert!(approx_eq(results[2].amplitudes()[1], -plus));
+    }
+
+    #[test]
+    fn test_execute_enumerates_independent_error_choices_for_each_qubit() {
+        let config: SimulatorConfig =
+            toml::from_str("[state_prep_error]\np = 0.5\np_x = 0.25\np_z = 0.25\n").unwrap();
+        let simulator = Simulator::new(config).unwrap();
+        let circuit = Circuit::new(2);
+
+        let results = simulator.execute(&circuit, None).unwrap();
+
+        assert_eq!(results.len(), 9);
+        assert_eq!(
+            results[0].state_prep_errors(),
+            &[StatePrepError::NoError, StatePrepError::NoError]
+        );
+        assert_eq!(
+            results[4].state_prep_errors(),
+            &[StatePrepError::X, StatePrepError::X]
+        );
+        assert_eq!(
+            results[8].state_prep_errors(),
+            &[StatePrepError::Z, StatePrepError::Z]
+        );
+        let total_probability: f64 = results
+            .iter()
+            .map(SimulationResult::state_prep_error_probability)
+            .sum();
+        assert!((total_probability - 1.0).abs() < 1e-10);
+        assert!(approx_eq(
+            results[3].amplitudes()[1],
+            Complex64::new(1.0, 0.0)
+        ));
+        assert!(approx_eq(
+            results[1].amplitudes()[2],
+            Complex64::new(1.0, 0.0)
+        ));
+    }
+
+    #[test]
+    fn test_execute_uses_default_no_error_probability() {
+        let simulator = Simulator::default();
+        let circuit = Circuit::new(2);
+
+        let results = simulator.execute(&circuit, None).unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].state_prep_errors(),
+            &[StatePrepError::NoError, StatePrepError::NoError]
+        );
+        assert_eq!(results[0].state_prep_error_probability(), 1.0);
+    }
+
     struct SingleQubitErrorCase {
         name: &'static str,
         expected: [Complex64; 2],
@@ -433,7 +678,8 @@ mod tests {
         let gate_matrix_registry: GateMatrixRegistry = Default::default();
         let state = simulator_with_gates(gate_matrix_registry, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(1.0, 0.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(0.0, 0.0)));
@@ -480,7 +726,8 @@ mod tests {
 
         let state = simulator_with_gates(gate_matrix_registry, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, 0.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(1.0, 0.0)));
@@ -494,7 +741,8 @@ mod tests {
 
         let state = simulator_with_gates(gate_matrix_registry, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(
             state.amplitudes[0],
@@ -514,7 +762,8 @@ mod tests {
 
         let state = simulator_with_gates(gate_matrix_registry, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, 0.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(0.0, 1.0)));
@@ -529,7 +778,8 @@ mod tests {
 
         let state = simulator_with_gates(gate_matrix_registry, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, 0.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(-1.0, 0.0)));
@@ -548,7 +798,8 @@ mod tests {
 
         let state = simulator_with_gates(gate_matrix_registry, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         // Due to floating-point math, we use a small tolerance for assertions
         let tolerance = 1e-10;
@@ -582,7 +833,8 @@ mod tests {
 
         let state = simulator_with_gates(gate_matrix_registry, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, 0.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(1.0, 0.0)));
@@ -609,7 +861,8 @@ mod tests {
 
         let state = simulator_with_gates(gates, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, 0.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(-1.0, 0.0)));
@@ -625,7 +878,7 @@ mod tests {
         let mut circuit = Circuit::new(1);
         circuit.x(0).unwrap();
 
-        let state = simulator.execute(&circuit, None).unwrap();
+        let state = simulator.execute(&circuit, None).unwrap().remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, 0.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(-1.0, 0.0)));
@@ -690,7 +943,7 @@ mod tests {
             circuit.x(0).unwrap();
             apply_gate(&mut circuit);
 
-            let state = simulator.execute(&circuit, None).unwrap();
+            let state = simulator.execute(&circuit, None).unwrap().remove(0);
             for (actual, expected) in state.amplitudes.iter().zip(expected) {
                 assert!(
                     approx_eq(*actual, expected),
@@ -717,7 +970,7 @@ mod tests {
         ];
         circuit.unitary(0, x, None, 0.0).unwrap();
 
-        let state = simulator.execute(&circuit, None).unwrap();
+        let state = simulator.execute(&circuit, None).unwrap().remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, 0.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(-1.0, 0.0)));
@@ -739,7 +992,7 @@ mod tests {
         let mut circuit = Circuit::new(2);
         circuit.x(1).unwrap().cnot(0, 1).unwrap();
 
-        let state = simulator.execute(&circuit, None).unwrap();
+        let state = simulator.execute(&circuit, None).unwrap().remove(0);
 
         assert!(approx_eq(state.amplitudes[1], Complex64::new(1.0, 0.0)));
         assert!(state.amplitudes.iter().enumerate().all(
@@ -804,7 +1057,7 @@ mod tests {
             circuit.x(1).unwrap();
             apply_gate(&mut circuit);
 
-            let state = simulator.execute(&circuit, None).unwrap();
+            let state = simulator.execute(&circuit, None).unwrap().remove(0);
             assert!(
                 state
                     .amplitudes
@@ -827,7 +1080,8 @@ mod tests {
 
         let state = simulator_with_gates(gate_matrix_registry, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[3], Complex64::new(1.0, 0.0)));
     }
@@ -850,7 +1104,8 @@ mod tests {
 
         let state = simulator_with_gates(gates, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, 0.0)));
         assert!(approx_eq(
@@ -882,7 +1137,8 @@ mod tests {
 
         let state = simulator_with_gates(gates, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(
             state.amplitudes[0],
@@ -905,7 +1161,8 @@ mod tests {
 
         let state = simulator_with_gates(gate_matrix_registry, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[3], Complex64::new(-1.0, 0.0)));
     }
@@ -928,7 +1185,8 @@ mod tests {
 
         let state = simulator_with_gates(gates, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, 0.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(0.0, 0.0)));
@@ -948,7 +1206,8 @@ mod tests {
 
         let state = simulator_with_gates(gate_matrix_registry, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[2], Complex64::new(1.0, 0.0)));
     }
@@ -971,7 +1230,8 @@ mod tests {
 
         let state = simulator_with_gates(gates, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(
             state.amplitudes[1],
@@ -998,7 +1258,8 @@ mod tests {
 
         let state = simulator_with_gates(gate_matrix_registry, EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         // A Bell State creates a 50/50 superposition of |00> and |11>.
         // The states |01> and |10> should have exactly 0 probability.
@@ -1022,7 +1283,8 @@ mod tests {
 
         let state = simulator_with_gates(ERR_GATE_MATRIX_REGISTRY.clone(), EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, -1.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(0.0, 0.0)));
@@ -1036,7 +1298,8 @@ mod tests {
 
         let state = simulator_with_gates(ERR_GATE_MATRIX_REGISTRY.clone(), EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, -1.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(0.0, 0.0)));
@@ -1050,7 +1313,8 @@ mod tests {
 
         let state = simulator_with_gates(ERR_GATE_MATRIX_REGISTRY.clone(), EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, -1.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(0.0, 0.0)));
@@ -1064,7 +1328,8 @@ mod tests {
 
         let state = simulator_with_gates(ERR_GATE_MATRIX_REGISTRY.clone(), EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(0.0, -1.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(0.0, 0.0)));
@@ -1078,7 +1343,8 @@ mod tests {
 
         let state = simulator_with_gates(ERR_GATE_MATRIX_REGISTRY.clone(), EngineConfig::default())
             .execute(&circuit, None)
-            .unwrap();
+            .unwrap()
+            .remove(0);
 
         assert!(approx_eq(state.amplitudes[0], Complex64::new(1.0, 0.0)));
         assert!(approx_eq(state.amplitudes[1], Complex64::new(0.0, 0.0)));
@@ -1103,8 +1369,8 @@ mod tests {
         let mut circuit = Circuit::new(1);
         circuit.x(0).unwrap();
 
-        let noisy_state = noisy_simulator.execute(&circuit, None).unwrap();
-        let ideal_state = ideal_simulator.execute(&circuit, None).unwrap();
+        let noisy_state = noisy_simulator.execute(&circuit, None).unwrap().remove(0);
+        let ideal_state = ideal_simulator.execute(&circuit, None).unwrap().remove(0);
 
         assert!(approx_eq(
             noisy_state.amplitudes[0],
@@ -1133,7 +1399,10 @@ mod tests {
     fn test_simulation_result_exposes_amplitudes_and_probabilities() {
         let mut circuit = Circuit::new(1);
         circuit.h(0).unwrap();
-        let result = Simulator::default().execute(&circuit, None).unwrap();
+        let result = Simulator::default()
+            .execute(&circuit, None)
+            .unwrap()
+            .remove(0);
 
         assert_eq!(result.num_qubits(), 1);
         assert!(approx_eq(

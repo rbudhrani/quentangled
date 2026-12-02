@@ -14,6 +14,8 @@ const DEFAULT_CHUNK_SIZE: usize = 4_096;
 pub enum ConfigError {
     /// The parallel chunk size is zero.
     InvalidChunkSize,
+    /// State preparation error probabilities are invalid or do not sum to one.
+    InvalidStatePrepErrorProbabilities,
     /// A gate settings table names an unsupported gate.
     UnknownGate(String),
     /// Multiple gate settings tables name the same gate, ignoring case.
@@ -58,6 +60,10 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidChunkSize => write!(formatter, "chunk_size must be greater than 0"),
+            Self::InvalidStatePrepErrorProbabilities => write!(
+                formatter,
+                "state preparation probabilities p, p_x, and p_z must be finite, in [0, 1], and sum to 1"
+            ),
             Self::UnknownGate(name) => write!(formatter, "unknown gate configuration `{name}`"),
             Self::DuplicateGate(name) => {
                 write!(formatter, "duplicate gate configuration `{name}`")
@@ -103,6 +109,9 @@ pub struct SimulatorConfig {
     /// CPU parallelism settings used by this simulator instance.
     #[serde(default)]
     pub engine: EngineConfig,
+    /// Per-qubit state preparation error probabilities.
+    #[serde(default)]
+    pub state_prep_error: StatePrepErrorConfig,
     /// Optional physical properties keyed by gate name (for example, `x` or `cnot`).
     #[serde(default)]
     pub gates: HashMap<String, GatePropsConfig>,
@@ -127,6 +136,20 @@ impl SimulatorConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.engine.chunk_size == 0 {
             return Err(ConfigError::InvalidChunkSize);
+        }
+
+        let state_prep_error = self.state_prep_error;
+        let probabilities = [
+            state_prep_error.p,
+            state_prep_error.p_x,
+            state_prep_error.p_z,
+        ];
+        if probabilities
+            .iter()
+            .any(|probability| !probability.is_finite() || !(0.0..=1.0).contains(probability))
+            || (probabilities.iter().sum::<f64>() - 1.0).abs() > 1e-10
+        {
+            return Err(ConfigError::InvalidStatePrepErrorProbabilities);
         }
 
         let mut configured_names = HashSet::with_capacity(self.gates.len());
@@ -282,6 +305,28 @@ impl Default for EngineConfig {
     }
 }
 
+/// Independent per-qubit probabilities for state preparation errors.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub struct StatePrepErrorConfig {
+    /// Probability of preparing the qubit without an error.
+    pub p: f64,
+    /// Probability of applying an X error.
+    pub p_x: f64,
+    /// Probability of applying a Z error.
+    pub p_z: f64,
+}
+
+impl Default for StatePrepErrorConfig {
+    fn default() -> Self {
+        Self {
+            p: 1.0,
+            p_x: 0.0,
+            p_z: 0.0,
+        }
+    }
+}
+
 /// Optional properties parsed for each gate from TOML.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GatePropsConfig {
@@ -306,7 +351,29 @@ mod tests {
             DEFAULT_PARALLELISM_THRESHOLD
         );
         assert_eq!(config.engine.chunk_size, DEFAULT_CHUNK_SIZE);
+        assert_eq!(config.state_prep_error.p, 1.0);
+        assert_eq!(config.state_prep_error.p_x, 0.0);
+        assert_eq!(config.state_prep_error.p_z, 0.0);
         assert!(config.gates.is_empty());
+    }
+
+    #[test]
+    fn test_state_prep_error_probabilities_must_be_valid() {
+        for toml in [
+            "[state_prep_error]\np = 0.5\np_x = 0.5\np_z = 0.5\n",
+            "[state_prep_error]\np = -0.1\np_x = 0.5\np_z = 0.6\n",
+            "[state_prep_error]\np = 0.5\np_x = 0.5\np_z = inf\n",
+        ] {
+            let config: SimulatorConfig = toml::from_str(toml).unwrap();
+            assert_eq!(
+                config.validate(),
+                Err(ConfigError::InvalidStatePrepErrorProbabilities)
+            );
+        }
+
+        let config: SimulatorConfig =
+            toml::from_str("[state_prep_error]\np = 0.2\np_x = 0.3\np_z = 0.5\n").unwrap();
+        assert!(config.validate().is_ok());
     }
 
     #[test]
