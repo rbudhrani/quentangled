@@ -103,15 +103,8 @@ error_matrix = [
 ]
 ```
 
-The configured error matrix is applied after the ideal gate, so the effective
-operation is `error_matrix * gate_matrix`. Configuration loading rejects
-matrices of the wrong size, non-finite or non-unitary matrices, and settings
-that specify both error models. These matrices model coherent unitary errors;
-stochastic noise channels are not represented. A configured matrix under
-`[gates.unitary]` is applied after each custom single-qubit unitary operation.
-The optional error matrix passed to `Circuit::unitary` remains available; if
-both are supplied, the simulator-configured matrix is applied last. An angle
-error is undefined for an arbitrary custom unitary and is rejected.
+The configured error matrix is applied after the ideal gate, so the effective operation is `error_matrix * gate_matrix`. Configuration loading rejects matrices of the wrong size, non-finite or non-unitary matrices, and settings that specify both error models. These matrices model coherent unitary errors; stochastic noise channels are not represented. A configured matrix under `[gates.unitary]` is applied after each custom single-qubit unitary operation.
+The optional error matrix passed to `Circuit::unitary` remains available; if both are supplied, the simulator-configured matrix is applied last. An angle error is undefined for an arbitrary custom unitary and is rejected.
 
 Load the configuration into a simulator instance. Settings belong to that instance, so separate simulators can use different configurations without affecting one another:
 
@@ -169,31 +162,52 @@ entangled states. Use `None` to start in the default `|0...0>` state.
 
 ### State preparation errors
 
-State preparation errors can be enumerated independently for each qubit. Set
-the probabilities for no error, an X error, and a Z error in the simulator
-configuration; they must be finite probabilities in `[0, 1]` and sum to `1`:
+State preparation errors can be enumerated independently for each qubit. Set default probabilities for no error, an X error, and a Z error in the simulator configuration; they must be finite probabilities in `[0, 1]` and sum to `1`. Use `qubits` tables to override the probabilities for a zero-based qubit index. Qubits without an override use the defaults:
 
 ```toml
 [state_prep_error]
 p = 0.8
 p_x = 0.1
 p_z = 0.1
+
+[state_prep_error.qubits."0"]
+p = 0.7
+p_x = 0.2
+p_z = 0.1
+
+[state_prep_error.qubits."1"]
+p = 0.7
+p_x = 0.2
+p_z = 0.1
 ```
 
 `execute` runs the circuit once for every non-zero-probability assignment.
-Each returned `SimulationResult` contains one unaveraged outcome, its per-qubit
-assignment via `state_prep_errors()`, and the assignment probability via
-`state_prep_error_probability()`. For example:
+Each returned `SimulationResult` contains one unaveraged outcome, its per-qubit assignment via `state_prep_errors()`, and the assignment probability via `state_prep_error_probability()`.
+With the two-qubit settings above, each qubit has three nonzero choices, so the simulator returns `3 × 3 = 9` results.
+This Bell circuit prints each error assignment, its weight, and its amplitude vector:
 
 ```rust
-let results = simulator.execute(&circuit, None)?;
-for result in results {
-    println!(
-        "Errors: {:?}, assignment probability: {}",
-        result.state_prep_errors(),
-        result.state_prep_error_probability()
-    );
-    println!("Probabilities: {:?}", result.probabilities());
+use quentangled::{Circuit, Simulator, SimulatorConfig};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = SimulatorConfig::from_file("quentangled.toml")?;
+    let simulator = Simulator::new(config)?;
+    let mut circuit = Circuit::new(2);
+    circuit.h(0)?.cnot(0, 1)?;
+
+    let results = simulator.execute(&circuit, None)?;
+    assert_eq!(results.len(), 9);
+
+    for result in results {
+        println!(
+            "Errors: {:?}, assignment probability: {}",
+            result.state_prep_errors(),
+            result.state_prep_error_probability()
+        );
+        println!("Amplitudes: {:?}", result.amplitudes());
+    }
+
+    Ok(())
 }
 ```
 

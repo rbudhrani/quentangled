@@ -11,5 +11,6 @@ pub use backend::executor::{SimulationError, SimulationResult, Simulator, StateP
 pub use core::circuit::{Circuit, CircuitError};
 pub use core::config::{
     ConfigError, EngineConfig, GatePropsConfig, SimulatorConfig, StatePrepErrorConfig,
+    StatePrepErrorProbabilities,
 };
 pub use num_complex::Complex64;

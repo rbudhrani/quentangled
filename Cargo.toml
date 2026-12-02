@@ -20,7 +20,7 @@ criterion = "0.8"
 dhat = "0.3"
 
 [profile.release]
-opt-level = 3       # Maximize execution speed (this is the default, but good to be explicit)
+opt-level = 3       # Maximise execution speed (this is the default, but good to be explicit)
 lto = true          # Enable Link Time Optimization (Fat LTO)
 codegen-units = 1   # Compile everything in one chunk for better optimization
 strip = true        # Automatically strip debug symbols and symbols tables
