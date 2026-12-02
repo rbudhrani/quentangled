@@ -1,7 +1,7 @@
 # Quentangled
 
 [![CI](https://github.com/rbudhrani/quentangled/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rbudhrani/quentangled/actions/workflows/ci.yml)
-[![Crates.io](https://img.shields.io/crates/v/quentangled.svg)](https://crates.io/crates/quentangled)
+[![Crates.io](https://img.shields.io/crates/v/quentangled.svg?cacheSeconds=300)](https://crates.io/crates/quentangled)
 [![Documentation](https://docs.rs/quentangled/badge.svg)](https://docs.rs/quentangled)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
