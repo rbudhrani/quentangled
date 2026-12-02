@@ -17,7 +17,7 @@ mod state_vector;
 use state_vector::StateVector;
 
 fn bench_state_initialisation(c: &mut Criterion) {
-    let mut group = c.benchmark_group("state_vector_initialization");
+    let mut group = c.benchmark_group("state_vector_initialisation");
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(2));
 

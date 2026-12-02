@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -16,6 +16,11 @@ pub enum ConfigError {
     InvalidChunkSize,
     /// State preparation error probabilities are invalid or do not sum to one.
     InvalidStatePrepErrorProbabilities,
+    /// State preparation error probabilities for a qubit are invalid or do not sum to one.
+    InvalidQubitStatePrepErrorProbabilities {
+        /// The qubit whose probabilities are invalid.
+        qubit: usize,
+    },
     /// A gate settings table names an unsupported gate.
     UnknownGate(String),
     /// Multiple gate settings tables name the same gate, ignoring case.
@@ -63,6 +68,10 @@ impl fmt::Display for ConfigError {
             Self::InvalidStatePrepErrorProbabilities => write!(
                 formatter,
                 "state preparation probabilities p, p_x, and p_z must be finite, in [0, 1], and sum to 1"
+            ),
+            Self::InvalidQubitStatePrepErrorProbabilities { qubit } => write!(
+                formatter,
+                "state preparation probabilities for qubit {qubit} must be finite, in [0, 1], and sum to 1"
             ),
             Self::UnknownGate(name) => write!(formatter, "unknown gate configuration `{name}`"),
             Self::DuplicateGate(name) => {
@@ -138,18 +147,22 @@ impl SimulatorConfig {
             return Err(ConfigError::InvalidChunkSize);
         }
 
-        let state_prep_error = self.state_prep_error;
-        let probabilities = [
+        let state_prep_error = &self.state_prep_error;
+        if !valid_state_prep_probabilities(
             state_prep_error.p,
             state_prep_error.p_x,
             state_prep_error.p_z,
-        ];
-        if probabilities
-            .iter()
-            .any(|probability| !probability.is_finite() || !(0.0..=1.0).contains(probability))
-            || (probabilities.iter().sum::<f64>() - 1.0).abs() > 1e-10
-        {
+        ) {
             return Err(ConfigError::InvalidStatePrepErrorProbabilities);
+        }
+        for (&qubit, probabilities) in &state_prep_error.qubits {
+            if !valid_state_prep_probabilities(
+                probabilities.p,
+                probabilities.p_x,
+                probabilities.p_z,
+            ) {
+                return Err(ConfigError::InvalidQubitStatePrepErrorProbabilities { qubit });
+            }
         }
 
         let mut configured_names = HashSet::with_capacity(self.gates.len());
@@ -305,10 +318,37 @@ impl Default for EngineConfig {
     }
 }
 
-/// Independent per-qubit probabilities for state preparation errors.
+fn valid_state_prep_probabilities(p: f64, p_x: f64, p_z: f64) -> bool {
+    let probabilities = [p, p_x, p_z];
+    !probabilities
+        .iter()
+        .any(|probability| !probability.is_finite() || !(0.0..=1.0).contains(probability))
+        && (probabilities.iter().sum::<f64>() - 1.0).abs() <= 1e-10
+}
+
+fn deserialize_qubit_overrides<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<usize, StatePrepErrorProbabilities>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw_overrides = HashMap::<String, StatePrepErrorProbabilities>::deserialize(deserializer)?;
+    let mut overrides = HashMap::with_capacity(raw_overrides.len());
+    for (index, probabilities) in raw_overrides {
+        let qubit = index.parse::<usize>().map_err(serde::de::Error::custom)?;
+        if overrides.insert(qubit, probabilities).is_some() {
+            return Err(serde::de::Error::custom(format!(
+                "duplicate state preparation error configuration for qubit {qubit}"
+            )));
+        }
+    }
+    Ok(overrides)
+}
+
+/// Probabilities for no state preparation error, an X error, and a Z error.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default)]
-pub struct StatePrepErrorConfig {
+pub struct StatePrepErrorProbabilities {
     /// Probability of preparing the qubit without an error.
     pub p: f64,
     /// Probability of applying an X error.
@@ -317,12 +357,39 @@ pub struct StatePrepErrorConfig {
     pub p_z: f64,
 }
 
-impl Default for StatePrepErrorConfig {
+impl Default for StatePrepErrorProbabilities {
     fn default() -> Self {
         Self {
             p: 1.0,
             p_x: 0.0,
             p_z: 0.0,
+        }
+    }
+}
+
+/// Default and per-qubit probabilities for state preparation errors.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct StatePrepErrorConfig {
+    /// Default probability of preparing a qubit without an error.
+    pub p: f64,
+    /// Default probability of applying an X error.
+    pub p_x: f64,
+    /// Default probability of applying a Z error.
+    pub p_z: f64,
+    /// Optional per-qubit overrides, keyed by zero-based qubit index.
+    #[serde(default, deserialize_with = "deserialize_qubit_overrides")]
+    pub qubits: HashMap<usize, StatePrepErrorProbabilities>,
+}
+
+impl Default for StatePrepErrorConfig {
+    fn default() -> Self {
+        let probabilities = StatePrepErrorProbabilities::default();
+        Self {
+            p: probabilities.p,
+            p_x: probabilities.p_x,
+            p_z: probabilities.p_z,
+            qubits: HashMap::new(),
         }
     }
 }
@@ -374,6 +441,25 @@ mod tests {
         let config: SimulatorConfig =
             toml::from_str("[state_prep_error]\np = 0.2\np_x = 0.3\np_z = 0.5\n").unwrap();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_per_qubit_state_prep_error_probabilities_are_validated() {
+        let config: SimulatorConfig = toml::from_str(
+            "[state_prep_error]\np = 0.8\np_x = 0.1\np_z = 0.1\n\
+             [state_prep_error.qubits.\"1\"]\np = 0.5\np_x = 0.25\np_z = 0.25\n",
+        )
+        .unwrap();
+        assert!(config.validate().is_ok());
+        assert_eq!(config.state_prep_error.qubits[&1].p_x, 0.25);
+
+        let config: SimulatorConfig =
+            toml::from_str("[state_prep_error.qubits.\"1\"]\np = 0.5\np_x = 0.5\np_z = 0.5\n")
+                .unwrap();
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::InvalidQubitStatePrepErrorProbabilities { qubit: 1 })
+        );
     }
 
     #[test]

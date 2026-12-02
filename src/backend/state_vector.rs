@@ -411,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn test_product_state_initialization_uses_qubit_index_order() {
+    fn test_product_state_initialisation_uses_qubit_index_order() {
         let plus = Complex64::new(std::f64::consts::FRAC_1_SQRT_2, 0.0);
         let state = StateVector::with_initial_state(
             2,

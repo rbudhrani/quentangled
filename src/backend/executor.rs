@@ -7,7 +7,7 @@
 use super::state_vector::StateVector;
 use crate::backend::gate_matrices::GateMatrixRegistry;
 use crate::core::circuit::Circuit;
-use crate::core::config::{ConfigError, SimulatorConfig};
+use crate::core::config::{ConfigError, SimulatorConfig, StatePrepErrorProbabilities};
 use crate::core::gate::Gate;
 use crate::core::operation::Operation;
 use num_complex::Complex64;
@@ -133,6 +133,13 @@ pub enum SimulationError {
     },
     /// The number of state preparation error permutations overflows `usize`.
     StatePrepPermutationCountOverflow,
+    /// A state preparation override references a qubit outside the circuit.
+    StatePrepErrorQubitOutOfRange {
+        /// The configured qubit index.
+        qubit: usize,
+        /// The number of qubits in the circuit.
+        num_qubits: usize,
+    },
 }
 
 impl std::fmt::Display for SimulationError {
@@ -149,6 +156,10 @@ impl std::fmt::Display for SimulationError {
             Self::StatePrepPermutationCountOverflow => write!(
                 formatter,
                 "state preparation error permutation count overflows the platform size"
+            ),
+            Self::StatePrepErrorQubitOutOfRange { qubit, num_qubits } => write!(
+                formatter,
+                "state preparation error configuration references qubit {qubit}, but the circuit has {num_qubits} qubits"
             ),
         }
     }
@@ -191,8 +202,9 @@ impl Simulator {
     /// Executes the circuit once for every possible state preparation error assignment.
     ///
     /// Each qubit independently receives no error, an X error, or a Z error
-    /// according to this simulator's [`SimulatorConfig::state_prep_error`]
-    /// probabilities. Zero-probability choices are omitted. Results are returned
+    /// according to its configured probabilities, falling back to the default
+    /// [`SimulatorConfig::state_prep_error`] probabilities when no qubit override
+    /// is present. Zero-probability choices are omitted. Results are returned
     /// separately and are not averaged; each result includes its error assignment
     /// and the assignment's probability.
     ///
@@ -221,23 +233,44 @@ impl Simulator {
         circuit: &Circuit,
         initial_state: Option<&[(Complex64, Complex64)]>,
     ) -> Result<Vec<SimulationResult>, SimulationError> {
-        let config = self.config.state_prep_error;
-        let choices = [
-            (StatePrepError::NoError, config.p),
-            (StatePrepError::X, config.p_x),
-            (StatePrepError::Z, config.p_z),
-        ];
-        let active_choices = choices
+        let config = &self.config.state_prep_error;
+        let num_qubits = circuit.num_qubits();
+        if let Some(&qubit) = config.qubits.keys().find(|&&qubit| qubit >= num_qubits) {
+            return Err(SimulationError::StatePrepErrorQubitOutOfRange { qubit, num_qubits });
+        }
+
+        let choices: Vec<[(StatePrepError, f64); 3]> = (0..num_qubits)
+            .map(|qubit| {
+                let probabilities =
+                    config
+                        .qubits
+                        .get(&qubit)
+                        .copied()
+                        .unwrap_or(StatePrepErrorProbabilities {
+                            p: config.p,
+                            p_x: config.p_x,
+                            p_z: config.p_z,
+                        });
+                [
+                    (StatePrepError::NoError, probabilities.p),
+                    (StatePrepError::X, probabilities.p_x),
+                    (StatePrepError::Z, probabilities.p_z),
+                ]
+            })
+            .collect();
+        let permutation_count = choices
             .iter()
-            .filter(|(_, probability)| *probability > 0.0)
-            .count();
-        let permutation_count = (0..circuit.num_qubits())
-            .try_fold(1usize, |count, _| count.checked_mul(active_choices))
+            .try_fold(1usize, |count, qubit_choices| {
+                let active_choices = qubit_choices
+                    .iter()
+                    .filter(|(_, probability)| *probability > 0.0)
+                    .count();
+                count.checked_mul(active_choices)
+            })
             .ok_or(SimulationError::StatePrepPermutationCountOverflow)?;
 
         let mut assignments = Vec::with_capacity(permutation_count);
         collect_state_prep_assignments(
-            circuit.num_qubits(),
             &choices,
             &mut Vec::with_capacity(circuit.num_qubits()),
             1.0,
@@ -427,25 +460,23 @@ impl Simulator {
 /// * `probability` - Product of the probabilities selected so far.
 /// * `assignments` - Output list of complete assignments and their probabilities.
 fn collect_state_prep_assignments(
-    num_qubits: usize,
-    choices: &[(StatePrepError, f64); 3],
+    choices: &[[(StatePrepError, f64); 3]],
     current: &mut Vec<StatePrepError>,
     probability: f64,
     assignments: &mut Vec<(Vec<StatePrepError>, f64)>,
 ) {
-    if current.len() == num_qubits {
+    if current.len() == choices.len() {
         assignments.push((current.clone(), probability));
         return;
     }
 
-    for (error, choice_probability) in choices {
+    for (error, choice_probability) in &choices[current.len()] {
         if *choice_probability == 0.0 {
             continue;
         }
 
         current.push(*error);
         collect_state_prep_assignments(
-            num_qubits,
             choices,
             current,
             probability * *choice_probability,
@@ -643,6 +674,55 @@ mod tests {
             results[1].amplitudes()[2],
             Complex64::new(1.0, 0.0)
         ));
+    }
+
+    #[test]
+    fn test_execute_uses_per_qubit_state_prep_error_probabilities() {
+        let config: SimulatorConfig = toml::from_str(
+            "[state_prep_error]\np = 1.0\n\
+             [state_prep_error.qubits.\"0\"]\np = 0.5\np_x = 0.5\np_z = 0.0\n\
+             [state_prep_error.qubits.\"1\"]\np = 0.0\np_x = 0.0\np_z = 1.0\n",
+        )
+        .unwrap();
+        let simulator = Simulator::new(config).unwrap();
+        let circuit = Circuit::new(3);
+
+        let results = simulator.execute(&circuit, None).unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].state_prep_errors(),
+            &[
+                StatePrepError::NoError,
+                StatePrepError::Z,
+                StatePrepError::NoError
+            ]
+        );
+        assert_eq!(
+            results[1].state_prep_errors(),
+            &[
+                StatePrepError::X,
+                StatePrepError::Z,
+                StatePrepError::NoError
+            ]
+        );
+        assert!((results[0].state_prep_error_probability() - 0.5).abs() < 1e-10);
+        assert!((results[1].state_prep_error_probability() - 0.5).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_execute_rejects_per_qubit_override_outside_circuit_width() {
+        let config: SimulatorConfig =
+            toml::from_str("[state_prep_error.qubits.\"1\"]\np = 1.0\n").unwrap();
+        let simulator = Simulator::new(config).unwrap();
+
+        assert_eq!(
+            simulator.execute(&Circuit::new(1), None).unwrap_err(),
+            SimulationError::StatePrepErrorQubitOutOfRange {
+                qubit: 1,
+                num_qubits: 1,
+            }
+        );
     }
 
     #[test]
