@@ -103,15 +103,8 @@ error_matrix = [
 ]
 ```
 
-The configured error matrix is applied after the ideal gate, so the effective
-operation is `error_matrix * gate_matrix`. Configuration loading rejects
-matrices of the wrong size, non-finite or non-unitary matrices, and settings
-that specify both error models. These matrices model coherent unitary errors;
-stochastic noise channels are not represented. A configured matrix under
-`[gates.unitary]` is applied after each custom single-qubit unitary operation.
-The optional error matrix passed to `Circuit::unitary` remains available; if
-both are supplied, the simulator-configured matrix is applied last. An angle
-error is undefined for an arbitrary custom unitary and is rejected.
+The configured error matrix is applied after the ideal gate, so the effective operation is `error_matrix * gate_matrix`. Configuration loading rejects matrices of the wrong size, non-finite or non-unitary matrices, and settings that specify both error models. These matrices model coherent unitary errors; stochastic noise channels are not represented. A configured matrix under `[gates.unitary]` is applied after each custom single-qubit unitary operation.
+The optional error matrix passed to `Circuit::unitary` remains available; if both are supplied, the simulator-configured matrix is applied last. An angle error is undefined for an arbitrary custom unitary and is rejected.
 
 Load the configuration into a simulator instance. Settings belong to that instance, so separate simulators can use different configurations without affecting one another:
 
@@ -169,14 +162,22 @@ entangled states. Use `None` to start in the default `|0...0>` state.
 
 ### State preparation errors
 
-State preparation errors can be enumerated independently for each qubit. Set
-the probabilities for no error, an X error, and a Z error in the simulator
-configuration; they must be finite probabilities in `[0, 1]` and sum to `1`:
+State preparation errors can be enumerated independently for each qubit. Set default probabilities for no error, an X error, and a Z error in the simulator configuration; they must be finite probabilities in `[0, 1]` and sum to `1`. Use `qubits` tables to override the probabilities for a zero-based qubit index. ßQubits without an override use the defaults:
 
 ```toml
 [state_prep_error]
 p = 0.8
 p_x = 0.1
+p_z = 0.1
+
+[state_prep_error.qubits."0"]
+p = 0.7
+p_x = 0.2
+p_z = 0.1
+
+[state_prep_error.qubits."1"]
+p = 0.9
+p_x = 0.0
 p_z = 0.1
 ```
 
