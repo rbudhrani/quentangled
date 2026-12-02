@@ -56,9 +56,10 @@ cargo build --release -p quentangled
 ```
 
 ## 💻 Usage
-Quentangled allows the user to setup certain configuration parameters. These fall under 2 categories:
+Quentangled allows the user to setup certain configuration parameters. These fall under 3 categories:
 1. Engine related parameters
 2. Gate related parameters
+3. State preparation error probabilities
 
 These parameters can be provided in a TOML file called `quentangled.toml`. An example file is shown below:
 ```toml
@@ -123,14 +124,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
   let mut circuit = Circuit::new(2);
   circuit.h(0)?.cnot(0, 1)?;
-  let state = simulator.execute(&circuit, None)?;
+  let results = simulator.execute(&circuit, None)?;
 
-  println!("{:?}", state.probabilities());
+  println!("{:?}", results[0].probabilities());
   Ok(())
 }
 ```
 
-Execution returns a `SimulationResult` with amplitude and probability accessors; the state-vector backend remains an implementation detail.
+`Simulator::execute` returns a `Vec<SimulationResult>` with one unaveraged
+result for each non-zero-probability state preparation error assignment. With
+the default probabilities, that is one result with no errors. Each result
+provides amplitude and probability accessors; the state-vector backend remains
+an implementation detail.
 Missing settings use the defaults defined by `quentangled`.
 Gate names in TOML are case-insensitive; unknown names are rejected during configuration loading.
 
@@ -150,7 +155,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut circuit = Circuit::new(2);
     circuit.cnot(0, 1)?;
-    let state = simulator.execute(&circuit, Some(&input))?;
+    let results = simulator.execute(&circuit, Some(&input))?;
+    let state = &results[0];
 
     println!("Amplitudes: {:?}", state.amplitudes());
     println!("Probabilities: {:?}", state.probabilities());
@@ -160,6 +166,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Each pair must be normalised. This input format describes product states, not
 entangled states. Use `None` to start in the default `|0...0>` state.
+
+### State preparation errors
+
+State preparation errors can be enumerated independently for each qubit. Set
+the probabilities for no error, an X error, and a Z error in the simulator
+configuration; they must be finite probabilities in `[0, 1]` and sum to `1`:
+
+```toml
+[state_prep_error]
+p = 0.8
+p_x = 0.1
+p_z = 0.1
+```
+
+`execute` runs the circuit once for every non-zero-probability assignment.
+Each returned `SimulationResult` contains one unaveraged outcome, its per-qubit
+assignment via `state_prep_errors()`, and the assignment probability via
+`state_prep_error_probability()`. For example:
+
+```rust
+let results = simulator.execute(&circuit, None)?;
+for result in results {
+    println!(
+        "Errors: {:?}, assignment probability: {}",
+        result.state_prep_errors(),
+        result.state_prep_error_probability()
+    );
+    println!("Probabilities: {:?}", result.probabilities());
+}
+```
 
 ### Engine parameters
 The 2 parameters that can be set here are:
