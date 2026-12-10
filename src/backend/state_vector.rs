@@ -2,7 +2,9 @@
 
 use num_complex::Complex64;
 use rayon::prelude::*;
+use std::alloc::Layout;
 
+use crate::SimulationError;
 use crate::core::config::EngineConfig;
 
 /// Represents the quantum state of the system using a state vector.
@@ -22,6 +24,63 @@ pub(crate) struct StateVector {
 }
 
 impl StateVector {
+    /// Computes the state-vector length for a given qubit count.
+    ///
+    /// # Arguments
+    ///
+    /// * `num_qubits` - The number of qubits to simulate.
+    ///
+    /// # Returns
+    ///
+    /// The number of amplitudes, `2^num_qubits`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimulationError::StateVectorSizeOverflow`] if the amplitude count
+    /// or the size of one buffer exceeds the platform's allocation limits.
+    pub(crate) fn checked_len(num_qubits: usize) -> Result<usize, SimulationError> {
+        u32::try_from(num_qubits)
+            .ok()
+            .and_then(|shift| 1usize.checked_shl(shift))
+            .filter(|&len| Layout::array::<Complex64>(len).is_ok())
+            .ok_or(SimulationError::StateVectorSizeOverflow { num_qubits })
+    }
+
+    /// Reserves both buffers for a state vector.
+    ///
+    /// # Arguments
+    ///
+    /// * `num_qubits` - The number of qubits to simulate.
+    ///
+    /// # Returns
+    ///
+    /// A state vector with a zero-filled scratch buffer and an empty amplitudes
+    /// vector whose capacity is reserved for the initial state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimulationError::StateVectorSizeOverflow`] if the requested state
+    /// exceeds platform limits or [`SimulationError::AllocationFailed`] if either
+    /// buffer cannot be reserved.
+    fn allocate(num_qubits: usize) -> Result<Self, SimulationError> {
+        let len = Self::checked_len(num_qubits)?;
+        let mut amplitudes = Vec::new();
+        let mut buffer = Vec::new();
+        amplitudes
+            .try_reserve_exact(len)
+            .map_err(|_| SimulationError::AllocationFailed { num_qubits })?;
+        buffer
+            .try_reserve_exact(len)
+            .map_err(|_| SimulationError::AllocationFailed { num_qubits })?;
+        buffer.resize(len, Complex64::new(0.0, 0.0));
+
+        Ok(Self {
+            num_qubits,
+            amplitudes,
+            buffer,
+        })
+    }
+
     /// Initialises a new state vector in the |0...0> state.
     ///
     /// # Arguments
@@ -34,19 +93,23 @@ impl StateVector {
     /// ```compile_fail
     /// use quentangled::backend::state_vector::StateVector;
     /// ```
-    pub(crate) fn new(num_qubits: usize) -> Self {
-        // A system of n qubits has 2^n possible states
-        let len = 1 << num_qubits;
-
-        let mut amplitudes = vec![Complex64::new(0.0, 0.0); len];
-        // Initialise to state |0...0>
-        amplitudes[0] = Complex64::new(1.0, 0.0);
-
-        Self {
-            num_qubits,
-            amplitudes,
-            buffer: vec![Complex64::new(0.0, 0.0); len],
-        }
+    ///
+    /// # Returns
+    ///
+    /// A state vector with amplitude one at index zero and zero at all other indices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimulationError::StateVectorSizeOverflow`] if the requested state
+    /// exceeds platform limits or [`SimulationError::AllocationFailed`] if either
+    /// buffer cannot be reserved.
+    pub(crate) fn new(num_qubits: usize) -> Result<Self, SimulationError> {
+        let mut state = Self::allocate(num_qubits)?;
+        state
+            .amplitudes
+            .resize(state.buffer.len(), Complex64::new(0.0, 0.0));
+        state.amplitudes[0] = Complex64::new(1.0, 0.0);
+        Ok(state)
     }
 
     /// Builds the tensor product of individually specified qubit states.
@@ -57,19 +120,25 @@ impl StateVector {
     ///
     /// # Arguments
     ///
-    /// * `num_qubits` - The number of qubits represented by the state vector.
     /// * `states` - One `(amplitude_0, amplitude_1)` pair per qubit. The caller
-    ///   must ensure that the slice length equals `num_qubits` and that each
-    ///   pair is normalised.
+    ///   must ensure that each pair is normalised.
     ///
     /// # Returns
     ///
     /// A state vector containing the tensor product of the supplied single-qubit
     /// states. This input format represents product states, not entangled states;
-    /// the resulting state vector still contains `2^num_qubits` amplitudes.
-    pub(crate) fn with_initial_state(num_qubits: usize, states: &[(Complex64, Complex64)]) -> Self {
-        let len = 1 << num_qubits;
-        let mut amplitudes = Vec::with_capacity(len);
+    /// the resulting state vector contains `2^states.len()` amplitudes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimulationError::StateVectorSizeOverflow`] if the requested state
+    /// exceeds platform limits or [`SimulationError::AllocationFailed`] if either
+    /// buffer cannot be reserved.
+    pub(crate) fn with_initial_state(
+        states: &[(Complex64, Complex64)],
+    ) -> Result<Self, SimulationError> {
+        let mut state = Self::allocate(states.len())?;
+        let amplitudes = &mut state.amplitudes;
         amplitudes.push(Complex64::new(1.0, 0.0));
 
         for (amplitude_0, amplitude_1) in states {
@@ -81,11 +150,7 @@ impl StateVector {
             }
         }
 
-        Self {
-            num_qubits,
-            amplitudes,
-            buffer: vec![Complex64::new(0.0, 0.0); len],
-        }
+        Ok(state)
     }
 
     /// Applies a 2x2 unitary matrix representing a single-qubit gate.
@@ -393,7 +458,7 @@ mod tests {
 
     #[test]
     fn test_initialisation_initialises_to_ground_state() {
-        let state = StateVector::new(3); // 3 qubits = 8 states
+        let state = StateVector::new(3).unwrap(); // 3 qubits = 8 states
 
         assert_eq!(state.amplitudes.len(), 8);
         assert_eq!(state.buffer.len(), 8);
@@ -413,13 +478,11 @@ mod tests {
     #[test]
     fn test_product_state_initialisation_uses_qubit_index_order() {
         let plus = Complex64::new(std::f64::consts::FRAC_1_SQRT_2, 0.0);
-        let state = StateVector::with_initial_state(
-            2,
-            &[
-                (Complex64::new(0.0, 0.0), Complex64::new(1.0, 0.0)),
-                (plus, plus),
-            ],
-        );
+        let state = StateVector::with_initial_state(&[
+            (Complex64::new(0.0, 0.0), Complex64::new(1.0, 0.0)),
+            (plus, plus),
+        ])
+        .unwrap();
 
         assert_amplitudes_approx_eq(
             &state.amplitudes,
@@ -434,7 +497,7 @@ mod tests {
 
     #[test]
     fn test_pauli_x_gate_qubit_0_flips_qubit_0() {
-        let mut state = StateVector::new(2); // 2 qubits = 4 states: |00>, |01>, |10>, |11>
+        let mut state = StateVector::new(2).unwrap(); // 2 qubits = 4 states: |00>, |01>, |10>, |11>
 
         let pauli_x = [
             Complex64::new(0.0, 0.0),
@@ -459,7 +522,7 @@ mod tests {
 
     #[test]
     fn test_pauli_x_gate_qubit_0_flips_qubit_0_parallel() {
-        let mut state = StateVector::new(2); // 2 qubits = 4 states: |00>, |01>, |10>, |11>
+        let mut state = StateVector::new(2).unwrap(); // 2 qubits = 4 states: |00>, |01>, |10>, |11>
 
         let pauli_x = [
             Complex64::new(0.0, 0.0),
@@ -491,7 +554,7 @@ mod tests {
 
     #[test]
     fn test_cnot_gate_with_active_control_qubit_flips_target_qubit() {
-        let mut state = StateVector::new(2);
+        let mut state = StateVector::new(2).unwrap();
 
         // Force the state to |10> (Qubit 0 is 0, Qubit 1 is 1)
         state.amplitudes[0] = Complex64::new(0.0, 0.0);
@@ -531,7 +594,7 @@ mod tests {
 
     #[test]
     fn test_cnot_gate_with_inactive_control_qubit_does_not_flip_target_qubit() {
-        let mut state = StateVector::new(2);
+        let mut state = StateVector::new(2).unwrap();
 
         // Quantum state is |00>
         state.amplitudes[0] = Complex64::new(1.0, 0.0);
@@ -569,7 +632,7 @@ mod tests {
 
     #[test]
     fn test_cz_gate_with_active_control_qubit_adds_phase_to_target_qubit() {
-        let mut state = StateVector::new(2);
+        let mut state = StateVector::new(2).unwrap();
 
         // Force the state to |11> (Qubit 0 is 1, Qubit 1 is 1)
         state.amplitudes[0] = Complex64::new(0.0, 0.0);
@@ -608,7 +671,7 @@ mod tests {
 
     #[test]
     fn test_cz_gate_with_inactive_target_qubit_does_not_add_phase_to_target_qubit() {
-        let mut state = StateVector::new(2);
+        let mut state = StateVector::new(2).unwrap();
 
         // Force the state to |10> (Qubit 0 is 0, Qubit 1 is 1)
         state.amplitudes[0] = Complex64::new(0.0, 0.0);
@@ -647,7 +710,7 @@ mod tests {
 
     #[test]
     fn test_cz_gate_with_inactive_control_qubit_does_not_add_phase_to_target_qubit() {
-        let mut state = StateVector::new(2);
+        let mut state = StateVector::new(2).unwrap();
 
         // Force the state to |01> (Qubit 0 is 1, Qubit 1 is 0)
         state.amplitudes[0] = Complex64::new(0.0, 0.0);
@@ -692,7 +755,7 @@ mod tests {
             Complex64::new(0.25, -0.5),
             Complex64::new(0.75, 0.125),
         ];
-        let mut sequential = StateVector::new(4);
+        let mut sequential = StateVector::new(4).unwrap();
         for (i, amplitude) in sequential.amplitudes.iter_mut().enumerate() {
             *amplitude = Complex64::new(i as f64 * 0.125, i as f64 * -0.0625);
         }
@@ -740,7 +803,7 @@ mod tests {
             Complex64::new(0.0, 0.0),
             Complex64::new(1.0, 0.0),
         ];
-        let mut sequential = StateVector::new(2);
+        let mut sequential = StateVector::new(2).unwrap();
         sequential.amplitudes.fill(Complex64::new(0.0, 0.0));
         sequential.amplitudes[2] = Complex64::new(1.0, 0.0);
         let mut parallel = sequential.clone();
@@ -773,7 +836,7 @@ mod tests {
 
     #[test]
     fn test_swap_gate_swaps_qubits() {
-        let mut state = StateVector::new(2);
+        let mut state = StateVector::new(2).unwrap();
 
         // Force the state to |10> (Qubit 0 is 0, Qubit 1 is 1)
         state.amplitudes[0] = Complex64::new(0.0, 0.0);
@@ -818,7 +881,7 @@ mod tests {
             Complex64::new(0.25, -0.5),
             Complex64::new(0.75, 0.125),
         ];
-        let mut sequential = StateVector::new(4);
+        let mut sequential = StateVector::new(4).unwrap();
         for (i, amplitude) in sequential.amplitudes.iter_mut().enumerate() {
             *amplitude = Complex64::new(i as f64 * 0.125, i as f64 * -0.0625);
         }

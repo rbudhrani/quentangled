@@ -26,21 +26,32 @@ impl SimulationResult {
     ///
     /// # Arguments
     /// * `state` - The completed backend state produced by executing a circuit.
+    /// * `state_prep_errors` - One preparation error choice per qubit, ordered by qubit index.
+    /// * `state_prep_error_probability` - The probability of this error assignment.
     ///
     /// # Returns
-    /// A result containing the qubit count and amplitudes, without the backend buffer.
+    /// The final state amplitudes, qubit count, and state preparation metadata.
+    ///
+    /// # Errors
+    /// Returns [`SimulationError::AllocationFailed`] if storage for the per-qubit
+    /// preparation errors cannot be reserved.
     fn from_state_vector(
         state: StateVector,
         state_prep_errors: &[StatePrepError],
         state_prep_error_probability: f64,
-    ) -> Self {
+    ) -> Result<Self, SimulationError> {
         let (num_qubits, amplitudes) = state.into_parts();
-        Self {
+        let mut errors = Vec::new();
+        errors
+            .try_reserve_exact(state_prep_errors.len())
+            .map_err(|_| SimulationError::AllocationFailed { num_qubits })?;
+        errors.extend_from_slice(state_prep_errors);
+        Ok(Self {
             num_qubits,
             amplitudes,
-            state_prep_errors: state_prep_errors.to_vec(),
+            state_prep_errors: errors,
             state_prep_error_probability,
-        }
+        })
     }
 
     /// Returns the number of qubits represented by this result.
@@ -131,6 +142,16 @@ pub enum SimulationError {
         /// The index of the invalid qubit state.
         qubit: usize,
     },
+    /// The circuit's state vector exceeds the platform's allocation limits.
+    StateVectorSizeOverflow {
+        /// The number of qubits requested.
+        num_qubits: usize,
+    },
+    /// Memory for simulation state or results could not be reserved.
+    AllocationFailed {
+        /// The number of qubits requested.
+        num_qubits: usize,
+    },
     /// The number of state preparation error permutations overflows `usize`.
     StatePrepPermutationCountOverflow,
     /// A state preparation override references a qubit outside the circuit.
@@ -152,6 +173,14 @@ impl std::fmt::Display for SimulationError {
             Self::InvalidInitialQubitState { qubit } => write!(
                 formatter,
                 "initial state for qubit {qubit} must have finite, normalised amplitudes"
+            ),
+            Self::StateVectorSizeOverflow { num_qubits } => write!(
+                formatter,
+                "the state vector for a {num_qubits}-qubit circuit exceeds the platform's size limits"
+            ),
+            Self::AllocationFailed { num_qubits } => write!(
+                formatter,
+                "could not reserve memory for a {num_qubits}-qubit simulation"
             ),
             Self::StatePrepPermutationCountOverflow => write!(
                 formatter,
@@ -226,8 +255,13 @@ impl Simulator {
     /// Returns [`SimulationError::InitialStateQubitCountMismatch`] if the number
     /// of pairs does not match the circuit width,
     /// [`SimulationError::InvalidInitialQubitState`] if a pair is non-finite or
-    /// not normalised, or [`SimulationError::StatePrepPermutationCountOverflow`]
-    /// if the number of assignments cannot be represented.
+    /// not normalised, [`SimulationError::StatePrepErrorQubitOutOfRange`] if a
+    /// configured qubit is outside the circuit, or
+    /// [`SimulationError::StatePrepPermutationCountOverflow`] if the number of
+    /// assignments cannot be represented.
+    /// Returns [`SimulationError::StateVectorSizeOverflow`] if the state vector
+    /// exceeds platform limits or [`SimulationError::AllocationFailed`] if
+    /// memory for simulation state or results cannot be reserved.
     pub fn execute(
         &self,
         circuit: &Circuit,
@@ -235,6 +269,7 @@ impl Simulator {
     ) -> Result<Vec<SimulationResult>, SimulationError> {
         let config = &self.config.state_prep_error;
         let num_qubits = circuit.num_qubits();
+        StateVector::checked_len(num_qubits)?;
         if let Some(&qubit) = config.qubits.keys().find(|&&qubit| qubit >= num_qubits) {
             return Err(SimulationError::StatePrepErrorQubitOutOfRange { qubit, num_qubits });
         }
@@ -269,20 +304,25 @@ impl Simulator {
             })
             .ok_or(SimulationError::StatePrepPermutationCountOverflow)?;
 
-        let mut assignments = Vec::with_capacity(permutation_count);
-        collect_state_prep_assignments(
+        let mut results = Vec::new();
+        results
+            .try_reserve_exact(permutation_count)
+            .map_err(|_| SimulationError::AllocationFailed { num_qubits })?;
+        visit_state_prep_assignments(
             &choices,
-            &mut Vec::with_capacity(circuit.num_qubits()),
+            &mut Vec::with_capacity(num_qubits),
             1.0,
-            &mut assignments,
-        );
-
-        assignments
-            .into_iter()
-            .map(|(errors, probability)| {
-                self.execute_assignment(circuit, initial_state, &errors, probability)
-            })
-            .collect()
+            &mut |errors, probability| {
+                results.push(self.execute_assignment(
+                    circuit,
+                    initial_state,
+                    errors,
+                    probability,
+                )?);
+                Ok(())
+            },
+        )?;
+        Ok(results)
     }
 
     /// Runs one state preparation error assignment through the circuit.
@@ -296,9 +336,13 @@ impl Simulator {
     /// * `state_prep_errors` - One error choice per qubit, ordered by qubit index.
     /// * `state_prep_error_probability` - Probability weight for this assignment.
     ///
+    /// # Returns
+    /// The final state for this assignment and the probability of the assignment.
+    ///
     /// # Errors
     /// Returns an initial-state validation error if the supplied states do not
-    /// match the circuit width or contain invalid amplitudes.
+    /// match the circuit width or contain invalid amplitudes. Returns an error
+    /// if the state vector or result data cannot be allocated.
     fn execute_assignment(
         &self,
         circuit: &Circuit,
@@ -332,9 +376,9 @@ impl Simulator {
                     }
                 }
 
-                StateVector::with_initial_state(num_qubits, states)
+                StateVector::with_initial_state(states)?
             }
-            None => StateVector::new(num_qubits),
+            None => StateVector::new(num_qubits)?,
         };
 
         // For the state preparation errors, we apply the corresponding Pauli matrices to the qubits that have errors.
@@ -426,11 +470,7 @@ impl Simulator {
             }
         }
 
-        Ok(SimulationResult::from_state_vector(
-            state,
-            state_prep_errors,
-            state_prep_error_probability,
-        ))
+        SimulationResult::from_state_vector(state, state_prep_errors, state_prep_error_probability)
     }
 
     /// Estimates total circuit duration by summing configured gate durations.
@@ -447,27 +487,31 @@ impl Simulator {
     }
 }
 
-/// Appends every non-zero-probability state preparation assignment.
+/// Visits each non-zero-probability state preparation assignment.
 ///
 /// Errors in each assignment are ordered by qubit index, and assignments follow
-/// the order of `choices`. Each stored probability is the product of the selected
+/// the order of `choices`. Each probability is the product of the selected
 /// per-qubit probabilities.
 ///
 /// # Arguments
-/// * `num_qubits` - Number of qubits to assign an error choice to.
 /// * `choices` - Available errors and their probabilities, in output order.
 /// * `current` - The partially constructed assignment used during recursion.
 /// * `probability` - Product of the probabilities selected so far.
-/// * `assignments` - Output list of complete assignments and their probabilities.
-fn collect_state_prep_assignments(
+/// * `visit` - Executes each complete assignment with its probability.
+///
+/// # Returns
+/// `Ok(())` once all assignments in the current branch have been visited.
+///
+/// # Errors
+/// Stops traversal and propagates the first [`SimulationError`] returned by `visit`.
+fn visit_state_prep_assignments(
     choices: &[[(StatePrepError, f64); 3]],
     current: &mut Vec<StatePrepError>,
     probability: f64,
-    assignments: &mut Vec<(Vec<StatePrepError>, f64)>,
-) {
+    visit: &mut impl FnMut(&[StatePrepError], f64) -> Result<(), SimulationError>,
+) -> Result<(), SimulationError> {
     if current.len() == choices.len() {
-        assignments.push((current.clone(), probability));
-        return;
+        return visit(current, probability);
     }
 
     for (error, choice_probability) in &choices[current.len()] {
@@ -476,14 +520,10 @@ fn collect_state_prep_assignments(
         }
 
         current.push(*error);
-        collect_state_prep_assignments(
-            choices,
-            current,
-            probability * *choice_probability,
-            assignments,
-        );
+        visit_state_prep_assignments(choices, current, probability * *choice_probability, visit)?;
         current.pop();
     }
+    Ok(())
 }
 
 impl Default for Simulator {
@@ -609,6 +649,51 @@ mod tests {
         assert_eq!(
             simulator.execute(&circuit, Some(&non_finite)).unwrap_err(),
             SimulationError::InvalidInitialQubitState { qubit: 0 }
+        );
+    }
+
+    #[test]
+    fn test_execute_rejects_oversized_state_vectors() {
+        let simulator = Simulator::default();
+        let max_amplitudes = isize::MAX as usize / std::mem::size_of::<Complex64>();
+        let capacity_overflow_width = max_amplitudes.ilog2() as usize + 1;
+
+        for num_qubits in [capacity_overflow_width, usize::BITS as usize] {
+            let circuit = Circuit::new(num_qubits);
+            let input = vec![(Complex64::new(1.0, 0.0), Complex64::new(0.0, 0.0)); num_qubits];
+
+            for initial_state in [None, Some(input.as_slice())] {
+                assert_eq!(
+                    simulator.execute(&circuit, initial_state).unwrap_err(),
+                    SimulationError::StateVectorSizeOverflow { num_qubits }
+                );
+            }
+        }
+
+        assert_eq!(
+            simulator
+                .execute(&Circuit::new(usize::MAX), None)
+                .unwrap_err(),
+            SimulationError::StateVectorSizeOverflow {
+                num_qubits: usize::MAX
+            }
+        );
+    }
+
+    #[test]
+    fn test_execute_rejects_oversized_state_prep_results() {
+        let config: SimulatorConfig =
+            toml::from_str("[state_prep_error]\np = 0.5\np_x = 0.5\n").unwrap();
+        let simulator = Simulator::new(config).unwrap();
+        // Two choices per qubit make the result list exceed Vec's byte limit.
+        let max_results = isize::MAX as usize / std::mem::size_of::<SimulationResult>();
+        let num_qubits = max_results.ilog2() as usize + 1;
+
+        assert_eq!(
+            simulator
+                .execute(&Circuit::new(num_qubits), None)
+                .unwrap_err(),
+            SimulationError::AllocationFailed { num_qubits }
         );
     }
 
