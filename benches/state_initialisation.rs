@@ -1,5 +1,6 @@
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use num_complex::Complex64;
+use quentangled::SimulationError;
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -27,14 +28,11 @@ fn bench_state_initialisation(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1 << num_qubits));
 
         group.bench_function(BenchmarkId::new("zero_state", num_qubits), |b| {
-            b.iter(|| black_box(StateVector::new(num_qubits)))
+            b.iter(|| black_box(StateVector::new(num_qubits).unwrap()))
         });
         group.bench_function(BenchmarkId::new("product_state", num_qubits), |b| {
             b.iter(|| {
-                black_box(StateVector::with_initial_state(
-                    num_qubits,
-                    black_box(&initial_state),
-                ))
+                black_box(StateVector::with_initial_state(black_box(&initial_state)).unwrap())
             })
         });
     }
