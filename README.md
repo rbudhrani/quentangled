@@ -130,6 +130,7 @@ the default probabilities, that is one result with no errors. Each result
 provides amplitude and probability accessors; the state-vector backend remains
 an implementation detail.
 Missing settings use the defaults defined by `quentangled`.
+Unknown configuration keys are rejected during TOML parsing.
 Gate names in TOML are case-insensitive; unknown names are rejected during configuration loading.
 
 To start from independent single-qubit states, pass one pair of complex

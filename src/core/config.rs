@@ -114,6 +114,7 @@ impl std::error::Error for ConfigError {}
 
 /// Configuration owned by one simulator instance.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimulatorConfig {
     /// CPU parallelism settings used by this simulator instance.
     #[serde(default)]
@@ -130,7 +131,8 @@ impl SimulatorConfig {
     /// Loads and validates simulator settings from a TOML file.
     ///
     /// # Errors
-    /// Returns an error if the file cannot be read, contains invalid TOML, or has invalid settings.
+    /// Returns an error if the file cannot be read, contains invalid TOML, or has
+    /// unknown fields or invalid settings.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
         let contents = fs::read_to_string(path)?;
         let config: Self = toml::from_str(&contents)?;
@@ -300,7 +302,7 @@ fn gate_name(gate: &Gate) -> &'static str {
 
 /// CPU and memory tuning parameters for one simulator.
 #[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 /// CPU parallelism and chunking settings for one simulator instance.
 pub struct EngineConfig {
     /// Minimum state-vector length at which gates use parallel execution.
@@ -347,7 +349,7 @@ where
 
 /// Probabilities for no state preparation error, an X error, and a Z error.
 #[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StatePrepErrorProbabilities {
     /// Probability of preparing the qubit without an error.
     pub p: f64,
@@ -369,7 +371,7 @@ impl Default for StatePrepErrorProbabilities {
 
 /// Default and per-qubit probabilities for state preparation errors.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StatePrepErrorConfig {
     /// Default probability of preparing a qubit without an error.
     pub p: f64,
@@ -396,6 +398,7 @@ impl Default for StatePrepErrorConfig {
 
 /// Optional properties parsed for each gate from TOML.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GatePropsConfig {
     /// Gate duration in nanoseconds; if present, must be finite and non-negative.
     pub time_ns: Option<f64>,
@@ -549,6 +552,31 @@ mod tests {
             error.downcast_ref::<ConfigError>(),
             Some(&ConfigError::UnknownGate("cnnot".to_string()))
         );
+    }
+
+    #[test]
+    fn test_from_file_rejects_unknown_fields() {
+        let path = std::env::temp_dir().join(format!(
+            "quentangled-unknown-field-{}.toml",
+            std::process::id()
+        ));
+        for (field, contents) in [
+            ("engnie", "[engnie]\nparallel_threshold = 32\n"),
+            ("paralell_threshold", "[engine]\nparalell_threshold = 32\n"),
+            ("rot_angel_err_rad", "[gates.x]\nrot_angel_err_rad = 0.3\n"),
+            ("p_xx", "[state_prep_error]\np_xx = 0.1\n"),
+            ("p_zz", "[state_prep_error.qubits.\"1\"]\np_zz = 0.1\n"),
+        ] {
+            fs::write(&path, contents).unwrap();
+            let result = SimulatorConfig::from_file(&path);
+            fs::remove_file(&path).unwrap();
+
+            let error = result.expect_err(field);
+            let error = error.downcast_ref::<toml::de::Error>().unwrap();
+            let expected = format!("unknown field `{field}`");
+            assert!(error.message().contains(&expected), "{error}");
+            assert!(error.span().is_some());
+        }
     }
 
     #[test]
