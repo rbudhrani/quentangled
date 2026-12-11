@@ -9,6 +9,7 @@ use num_complex::Complex64;
 
 use crate::core::config::SimulatorConfig;
 use crate::core::gate::Gate;
+use crate::core::matrix::multiply_2x2;
 use crate::core::operation::Operation;
 
 /// A quantum circuit representing a sequence of operations on a set of qubits.
@@ -431,15 +432,6 @@ fn is_unitary_2x2(matrix: &[Complex64; 4]) -> bool {
     (first_column_norm - 1.0).abs() <= tolerance
         && (second_column_norm - 1.0).abs() <= tolerance
         && columns_inner_product.norm() <= tolerance
-}
-
-fn multiply_2x2(lhs: [Complex64; 4], rhs: [Complex64; 4]) -> [Complex64; 4] {
-    [
-        lhs[0] * rhs[0] + lhs[1] * rhs[2],
-        lhs[0] * rhs[1] + lhs[1] * rhs[3],
-        lhs[2] * rhs[0] + lhs[3] * rhs[2],
-        lhs[2] * rhs[1] + lhs[3] * rhs[3],
-    ]
 }
 
 #[cfg(test)]
