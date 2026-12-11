@@ -980,6 +980,34 @@ mod tests {
     }
 
     #[test]
+    fn test_execute_phase_composes_large_finite_angles() {
+        let config: SimulatorConfig =
+            toml::from_str("[gates.phase]\nrot_angle_err_rad = 1.7976931348623157e308\n").unwrap();
+        let simulator = Simulator::new(config).unwrap();
+        let largest_phase = Complex64::new(f64::MAX.cos(), f64::MAX.sin());
+
+        for (theta, expected_phase) in [
+            (f64::MAX, largest_phase * largest_phase),
+            (-f64::MAX, Complex64::new(1.0, 0.0)),
+            (PI / 2.0, Complex64::new(0.0, 1.0) * largest_phase),
+        ] {
+            let mut circuit = Circuit::new(1);
+            circuit.h(0).unwrap().phase(0, theta).unwrap();
+            let results = simulator.execute(&circuit, None).unwrap();
+            let state = &results[0];
+
+            let expected = expected_phase * FRAC_1_SQRT_2;
+            assert!(
+                approx_eq(state.amplitudes()[1], expected),
+                "expected {expected} for theta {theta:e}, got {}",
+                state.amplitudes()[1]
+            );
+            let total_probability: f64 = state.probabilities().iter().sum();
+            assert!((total_probability - 1.0).abs() < 1e-10);
+        }
+    }
+
+    #[test]
     fn test_unitary2x2_gate_as_x_gate_flips_qubit() {
         let mut circuit = Circuit::new(1);
         let gate_matrix_registry: GateMatrixRegistry = Default::default();

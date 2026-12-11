@@ -25,8 +25,8 @@ pub struct GateMatrixRegistry {
     pub cz: Matrix2x2,
     /// SWAP matrix for the `|01⟩`/`|10⟩` subspace, including configured error.
     pub swap: Matrix2x2,
-    /// Rotation-angle error added to each requested phase-gate angle, in radians.
-    pub phase_angle_err_rad: f64,
+    /// Unit complex factor for the configured phase rotation-angle error.
+    phase_angle_error_factor: Complex64,
     /// Optional explicit errors applied after each standard single-qubit gate.
     pub x_error_matrix: Option<Matrix2x2>,
     pub y_error_matrix: Option<Matrix2x2>,
@@ -120,7 +120,7 @@ impl GateMatrixRegistry {
     /// * `config` - The configuration containing per-gate rotation-angle errors.
     ///
     /// # Returns
-    /// A registry of gate matrices plus the phase-angle error.
+    /// A registry of configured gate matrices and the phase-angle error factor.
     pub fn from_config(config: &SimulatorConfig) -> Self {
         Self {
             x: Self::x_matrix(config.gate_rotation_error_rad(&Gate::PauliX)),
@@ -130,7 +130,9 @@ impl GateMatrixRegistry {
             cnot: Self::x_matrix(config.gate_rotation_error_rad(&Gate::CNOT)),
             cz: Self::z_matrix(config.gate_rotation_error_rad(&Gate::CZ)),
             swap: Self::x_matrix(config.gate_rotation_error_rad(&Gate::SWAP)),
-            phase_angle_err_rad: config.gate_rotation_error_rad(&Gate::Phase(0.0)),
+            phase_angle_error_factor: Complex64::cis(
+                config.gate_rotation_error_rad(&Gate::Phase(0.0)),
+            ),
             x_error_matrix: configured_matrix::<4>(config, &Gate::PauliX),
             y_error_matrix: configured_matrix::<4>(config, &Gate::PauliY),
             z_error_matrix: configured_matrix::<4>(config, &Gate::PauliZ),
@@ -146,21 +148,22 @@ impl GateMatrixRegistry {
         }
     }
 
-    /// Generates a phase gate for the requested angle, including the configured error.
+    /// Generates a phase gate for the requested angle, including the configured rotation-angle error.
+    ///
+    /// Multiplying the two unit complex factors applies both rotations and avoids
+    /// overflow when the sum of the angles exceeds the range of `f64`.
     ///
     /// # Arguments
     /// * `theta` - The requested phase angle in radians.
     ///
     /// # Returns
-    /// The phase matrix for `theta + phase_angle_err_rad`, in row-major order.
+    /// The row-major phase matrix with the combined factor on the `|1>` diagonal.
     pub fn phase(&self, theta: f64) -> Matrix2x2 {
-        let angle = theta + self.phase_angle_err_rad;
-
         [
             Complex64::new(1.0, 0.0),
             Complex64::new(0.0, 0.0),
             Complex64::new(0.0, 0.0),
-            Complex64::new(angle.cos(), angle.sin()),
+            Complex64::cis(theta) * self.phase_angle_error_factor,
         ]
     }
 }
@@ -211,7 +214,7 @@ impl Default for GateMatrixRegistry {
                 Complex64::new(1.0, 0.0),
                 Complex64::new(0.0, 0.0),
             ],
-            phase_angle_err_rad: 0.0,
+            phase_angle_error_factor: Complex64::new(1.0, 0.0),
             x_error_matrix: None,
             y_error_matrix: None,
             z_error_matrix: None,
