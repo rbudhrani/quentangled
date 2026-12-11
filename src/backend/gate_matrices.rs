@@ -1,23 +1,22 @@
 use crate::core::config::SimulatorConfig;
 use crate::core::gate::Gate;
+use crate::core::matrix::{Matrix2x2, multiply_2x2};
 use num_complex::Complex64;
 use std::f64::consts::FRAC_1_SQRT_2;
 
-/// A 2x2 complex matrix stored in row-major order: `[m00, m01, m10, m11]`.
-pub type Matrix2x2 = [Complex64; 4];
 /// A 4x4 complex matrix stored in row-major order.
 pub type Matrix4x4 = [Complex64; 16];
 
 /// The gate matrices and phase error configured for a simulator.
 #[derive(Debug, Clone)]
 pub struct GateMatrixRegistry {
-    /// Pauli-X matrix including the configured rotation-angle error.
+    /// Pauli-X matrix including its configured error.
     pub x: Matrix2x2,
-    /// Pauli-Y matrix including the configured rotation-angle error.
+    /// Pauli-Y matrix including its configured error.
     pub y: Matrix2x2,
-    /// Pauli-Z matrix including the configured rotation-angle error.
+    /// Pauli-Z matrix including its configured error.
     pub z: Matrix2x2,
-    /// Hadamard matrix including the configured rotation-angle error.
+    /// Hadamard matrix including its configured error.
     pub h: Matrix2x2,
     /// CNOT target matrix including the configured rotation-angle error.
     pub cnot: Matrix2x2,
@@ -27,11 +26,7 @@ pub struct GateMatrixRegistry {
     pub swap: Matrix2x2,
     /// Unit complex factor for the configured phase rotation-angle error.
     phase_angle_error_factor: Complex64,
-    /// Optional explicit errors applied after each standard single-qubit gate.
-    pub x_error_matrix: Option<Matrix2x2>,
-    pub y_error_matrix: Option<Matrix2x2>,
-    pub z_error_matrix: Option<Matrix2x2>,
-    pub h_error_matrix: Option<Matrix2x2>,
+    /// Optional explicit error applied after the phase gate.
     pub phase_error_matrix: Option<Matrix2x2>,
     /// Optional explicit errors applied after the corresponding two-qubit gate.
     pub cnot_error_matrix: Option<Matrix4x4>,
@@ -114,29 +109,25 @@ impl GateMatrixRegistry {
         ]
     }
 
-    /// Builds the single-qubit matrices using a simulator's gate configuration.
+    /// Builds the gate matrices using a simulator's gate configuration.
     ///
     /// # Arguments
-    /// * `config` - The configuration containing per-gate rotation-angle errors.
+    /// * `config` - The configuration containing per-gate error settings.
     ///
     /// # Returns
     /// A registry of configured gate matrices and the phase-angle error factor.
     pub fn from_config(config: &SimulatorConfig) -> Self {
         Self {
-            x: Self::x_matrix(config.gate_rotation_error_rad(&Gate::PauliX)),
-            y: Self::y_matrix(config.gate_rotation_error_rad(&Gate::PauliY)),
-            z: Self::z_matrix(config.gate_rotation_error_rad(&Gate::PauliZ)),
-            h: Self::h_matrix(config.gate_rotation_error_rad(&Gate::Hadamard)),
+            x: configured_fixed_single_qubit_matrix(config, &Gate::PauliX, Self::x_matrix),
+            y: configured_fixed_single_qubit_matrix(config, &Gate::PauliY, Self::y_matrix),
+            z: configured_fixed_single_qubit_matrix(config, &Gate::PauliZ, Self::z_matrix),
+            h: configured_fixed_single_qubit_matrix(config, &Gate::Hadamard, Self::h_matrix),
             cnot: Self::x_matrix(config.gate_rotation_error_rad(&Gate::CNOT)),
             cz: Self::z_matrix(config.gate_rotation_error_rad(&Gate::CZ)),
             swap: Self::x_matrix(config.gate_rotation_error_rad(&Gate::SWAP)),
             phase_angle_error_factor: Complex64::cis(
                 config.gate_rotation_error_rad(&Gate::Phase(0.0)),
             ),
-            x_error_matrix: configured_matrix::<4>(config, &Gate::PauliX),
-            y_error_matrix: configured_matrix::<4>(config, &Gate::PauliY),
-            z_error_matrix: configured_matrix::<4>(config, &Gate::PauliZ),
-            h_error_matrix: configured_matrix::<4>(config, &Gate::Hadamard),
             phase_error_matrix: configured_matrix::<4>(config, &Gate::Phase(0.0)),
             cnot_error_matrix: configured_matrix::<16>(config, &Gate::CNOT),
             cz_error_matrix: configured_matrix::<16>(config, &Gate::CZ),
@@ -215,10 +206,6 @@ impl Default for GateMatrixRegistry {
                 Complex64::new(0.0, 0.0),
             ],
             phase_angle_error_factor: Complex64::new(1.0, 0.0),
-            x_error_matrix: None,
-            y_error_matrix: None,
-            z_error_matrix: None,
-            h_error_matrix: None,
             phase_error_matrix: None,
             cnot_error_matrix: None,
             cz_error_matrix: None,
@@ -226,6 +213,25 @@ impl Default for GateMatrixRegistry {
             unitary_error_matrix: None,
         }
     }
+}
+
+/// Builds the effective matrix for a fixed single-qubit gate.
+///
+/// # Arguments
+/// * `config` - The simulator's validated gate configuration.
+/// * `gate` - The fixed single-qubit gate whose settings to read.
+/// * `build_matrix` - Builds the gate matrix for the supplied rotation-angle error in radians.
+///
+/// # Returns
+/// The row-major gate matrix with its configured error. For an explicit error
+/// matrix, the result is `error_matrix * gate_matrix`.
+fn configured_fixed_single_qubit_matrix(
+    config: &SimulatorConfig,
+    gate: &Gate,
+    build_matrix: fn(f64) -> Matrix2x2,
+) -> Matrix2x2 {
+    let matrix = build_matrix(config.gate_rotation_error_rad(gate));
+    configured_matrix::<4>(config, gate).map_or(matrix, |error| multiply_2x2(error, matrix))
 }
 
 fn configured_matrix<const N: usize>(

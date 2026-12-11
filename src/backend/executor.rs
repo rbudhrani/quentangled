@@ -430,27 +430,15 @@ impl Simulator {
                         // --- Single-Qubit Gates ---
                         Gate::PauliX => {
                             state.apply_single_qubit_gate(qubits[0], gates.x, engine);
-                            if let Some(error) = gates.x_error_matrix {
-                                state.apply_single_qubit_gate(qubits[0], error, engine);
-                            }
                         }
                         Gate::PauliY => {
                             state.apply_single_qubit_gate(qubits[0], gates.y, engine);
-                            if let Some(error) = gates.y_error_matrix {
-                                state.apply_single_qubit_gate(qubits[0], error, engine);
-                            }
                         }
                         Gate::PauliZ => {
                             state.apply_single_qubit_gate(qubits[0], gates.z, engine);
-                            if let Some(error) = gates.z_error_matrix {
-                                state.apply_single_qubit_gate(qubits[0], error, engine);
-                            }
                         }
                         Gate::Hadamard => {
                             state.apply_single_qubit_gate(qubits[0], gates.h, engine);
-                            if let Some(error) = gates.h_error_matrix {
-                                state.apply_single_qubit_gate(qubits[0], error, engine);
-                            }
                         }
                         Gate::Phase(theta) => {
                             let matrix = gates.phase(*theta);
