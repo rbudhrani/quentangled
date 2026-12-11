@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.1](https://github.com/rbudhrani/quentangled/compare/quentangled-v0.3.0...quentangled-v0.3.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* Added checks to ensure that all the memory needed to execute a circuit can be allocated before execution begins. ([#20](https://github.com/rbudhrani/quentangled/issues/20)) ([10f0060](https://github.com/rbudhrani/quentangled/commit/10f00608d05de343d5202c7b03136b5504bad0e4))
+* Instead of adding the phase angle with its rotation error angle and then computing the unitary, the rotations are multiplied to avoid an overflow. ([#21](https://github.com/rbudhrani/quentangled/issues/21)) ([b63762a](https://github.com/rbudhrani/quentangled/commit/b63762adbf646aff1a9b87e707b5cb07a09af599))
+* Reject unknown TOML fields instead of silently falling back to defaults. ([#18](https://github.com/rbudhrani/quentangled/issues/18)) ([c46ebab](https://github.com/rbudhrani/quentangled/commit/c46ebab53b75f3670a591200015273f1a555ba33))
+
+
+### Performance Improvements
+
+* Combined error matrix and ideal matrix to reduce vector passes by half. ([#22](https://github.com/rbudhrani/quentangled/issues/22)) ([ae8b156](https://github.com/rbudhrani/quentangled/commit/ae8b15613cc412c6387d7ec3da671736ebb4e50f))
+
 ## [0.3.0](https://github.com/rbudhrani/quentangled/compare/quentangled-v0.2.0...quentangled-v0.3.0) (2026-12-02)
 
 
