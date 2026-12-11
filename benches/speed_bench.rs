@@ -1,5 +1,5 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use quentangled::{Circuit, Simulator};
+use quentangled::{Circuit, GatePropsConfig, Simulator, SimulatorConfig};
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -58,6 +58,29 @@ fn bench_speed(c: &mut Criterion) {
     circ_dist.cnot(0, 19).unwrap();
     group.bench_function("cnot_20_qubits_distant", |b| {
         b.iter(|| simulator.execute(black_box(&circ_dist), None).unwrap())
+    });
+
+    // Measure the cost of a configured Z error after each X gate, as in issue #17.
+    let mut error_config = SimulatorConfig::default();
+    error_config.engine.parallel_threshold = usize::MAX;
+    error_config.gates.insert(
+        "x".to_string(),
+        GatePropsConfig {
+            error_matrix: Some(vec![[1.0, 0.0], [0.0, 0.0], [0.0, 0.0], [-1.0, 0.0]]),
+            ..GatePropsConfig::default()
+        },
+    );
+    let simulator_with_error = Simulator::new(error_config).unwrap();
+    let mut circuit_with_error = Circuit::new(20);
+    for qubit in 0..17 {
+        circuit_with_error.x(qubit).unwrap();
+    }
+    group.bench_function("x_20_qubits_with_z_error", |b| {
+        b.iter(|| {
+            simulator_with_error
+                .execute(black_box(&circuit_with_error), None)
+                .unwrap()
+        })
     });
 
     // Signal to Criterion that the group configuration is complete
