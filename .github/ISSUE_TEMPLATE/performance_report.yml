@@ -17,7 +17,6 @@ body:
     attributes:
       label: Measurements and comparison
       description: Include timings, a baseline if available, and how the measurements were collected.
-      render: text
     validations:
       required: true
   - type: textarea
@@ -25,7 +24,6 @@ body:
     attributes:
       label: Benchmark or reproduction steps
       description: Provide the command or minimal benchmark needed to reproduce the measurements.
-      render: rust
     validations:
       required: true
   - type: textarea
