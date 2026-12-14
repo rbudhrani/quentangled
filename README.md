@@ -36,7 +36,7 @@ cargo bench
 Each bench serves a different purpose:
 - `threads_bench`: Creates a circuit to make the GHZ state. The simulator is then swept from 10 to 20 qubits. For each of those runs, it does a sequential run and parallel run. The sweep compares the parallel and sequential run to figure out when it is more beneficial to switch to parallelism.
 - `chunk_bench`: Runs the simulator using parallelism enabled for 20 qubits. It sweeps for the chunk size that is passed to each thread.
-- `speed_bench`: Runs the simulator with various circuits to benchmark the spped profile of the simulator.
+- `speed_bench`: Measures circuit execution and compares probability extraction with and without readout error on a completed 20-qubit GHZ result.
 
 ## 🚀 Installation
 
@@ -210,6 +210,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+```
+
+### Readout errors
+
+Use `SimulationResult::readout_probabilities(&model)` to compute the fulldistribution of recorded bitstrings after a circuit run. 
+The model applies independent assignment errors to each qubit. 
+Set `p_0_to_1` for the probability of reporting a `1` when the ideal outcome is `0`, and `p_1_to_0` for the reverse.
+Both rates must be finite and in `[0, 1]`.
+
+Pass a `ReadoutErrorModel` when you request observed probabilities. 
+Qubits use the default rates unless you supply an override for their zero-based index.
+The output uses the same ordering as `probabilities()`, with qubit 0 as the least significant bit.
+
+```rust
+use quentangled::{Circuit, ReadoutErrorModel, ReadoutErrorRates, Simulator};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut circuit = Circuit::new(2);
+    circuit.h(0)?.cnot(0, 1)?;
+    let results = Simulator::default().execute(&circuit, None)?;
+
+    let mut model = ReadoutErrorModel {
+        default_rates: ReadoutErrorRates {
+            p_0_to_1: 0.02,
+            p_1_to_0: 0.08,
+        },
+        ..ReadoutErrorModel::default()
+    };
+    model.qubits.insert(
+        1,
+        ReadoutErrorRates {
+            p_0_to_1: 0.04,
+            p_1_to_0: 0.10,
+        },
+    );
+
+    let result = &results[0];
+    println!("Before readout error {:?}", result.probabilities());
+    println!("Observed {:?}", result.readout_probabilities(&model)?);
+    Ok(())
+}
+```
+
+With state preparation errors enabled, each observed distribution is conditional on its result's preparation assignment. 
+To combine branches, sum their observed distributions weighted by `state_prep_error_probability()`.
+
+To compare the cost of extracting probabilities before and after readout error, run the two benchmarks on a precomputed 20-qubit GHZ result.
+
+```sh
+cargo bench --bench speed_bench -- ghz_20_qubits_probabilities
 ```
 
 ### Engine parameters
