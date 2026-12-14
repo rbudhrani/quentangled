@@ -4,6 +4,7 @@
 //! circuit (defined in the core crate) and the mathematical simulation engine.
 //! It translates instructions into linear algebra operations.
 
+use super::readout::{self, ReadoutError, ReadoutErrorModel};
 use super::state_vector::StateVector;
 use crate::backend::gate_matrices::GateMatrixRegistry;
 use crate::core::circuit::Circuit;
@@ -84,6 +85,39 @@ impl SimulationResult {
             .iter()
             .map(|amplitude| amplitude.norm_sqr())
             .collect()
+    }
+
+    /// Returns the full distribution of recorded outcomes after terminal readout error.
+    ///
+    /// Readout errors act independently on the qubits, using the same little-endian
+    /// indices as [`Self::probabilities`]. The distribution is conditional on this
+    /// result's state preparation assignment.
+    ///
+    /// ```
+    /// use quentangled::{Circuit, ReadoutErrorModel, ReadoutErrorRates, Simulator};
+    ///
+    /// let results = Simulator::default().execute(&Circuit::new(1), None)?;
+    /// let model = ReadoutErrorModel {
+    ///     default_rates: ReadoutErrorRates {
+    ///         p_0_to_1: 0.02,
+    ///         p_1_to_0: 0.08,
+    ///     },
+    ///     ..ReadoutErrorModel::default()
+    /// };
+    /// assert_eq!(results[0].readout_probabilities(&model)?, [0.98, 0.02]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    /// Returns a [`ReadoutError`] for invalid rates or an out-of-range override.
+    pub fn readout_probabilities(
+        &self,
+        model: &ReadoutErrorModel,
+    ) -> Result<Vec<f64>, ReadoutError> {
+        let passes = model.passes(self.num_qubits)?;
+        let mut probabilities = self.probabilities();
+        readout::apply(&mut probabilities, &passes);
+        Ok(probabilities)
     }
 
     /// Returns the probability of measuring one computational-basis state.
