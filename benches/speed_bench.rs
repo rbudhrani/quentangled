@@ -1,5 +1,7 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use quentangled::{Circuit, GatePropsConfig, Simulator, SimulatorConfig};
+use quentangled::{
+    Circuit, GatePropsConfig, ReadoutErrorModel, ReadoutErrorRates, Simulator, SimulatorConfig,
+};
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -79,6 +81,26 @@ fn bench_speed(c: &mut Criterion) {
         b.iter(|| {
             simulator_with_error
                 .execute(black_box(&circuit_with_error), None)
+                .unwrap()
+        })
+    });
+
+    // Measure probability extraction after circuit execution with and without readout.
+    let ghz_result = simulator.execute(&circ_20, None).unwrap().remove(0);
+    let readout = ReadoutErrorModel {
+        default_rates: ReadoutErrorRates {
+            p_0_to_1: 0.02,
+            p_1_to_0: 0.08,
+        },
+        ..ReadoutErrorModel::default()
+    };
+    group.bench_function("ghz_20_qubits_probabilities", |b| {
+        b.iter(|| black_box(&ghz_result).probabilities())
+    });
+    group.bench_function("ghz_20_qubits_probabilities_with_readout", |b| {
+        b.iter(|| {
+            black_box(&ghz_result)
+                .readout_probabilities(black_box(&readout))
                 .unwrap()
         })
     });
