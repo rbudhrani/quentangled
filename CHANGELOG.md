@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/rbudhrani/quentangled/compare/quentangled-v0.3.1...quentangled-v0.4.0) (2026-12-16)
+
+
+### Features
+
+* Implemented readout errors per qubit. ([#24](https://github.com/rbudhrani/quentangled/issues/24)) ([44cadf1](https://github.com/rbudhrani/quentangled/commit/44cadf1b8fbbecb8118d4b4ed08f8f057290f7bb))
+
 ## [0.3.1](https://github.com/rbudhrani/quentangled/compare/quentangled-v0.3.0...quentangled-v0.3.1) (2026-12-11)
 
 
